@@ -1,0 +1,302 @@
+#!/usr/bin/env ruby
+# frozen_string_literal: true
+
+require "csv"
+require "fileutils"
+require "json"
+require "nokogiri"
+require "open3"
+require "optparse"
+require "time"
+require "uri"
+
+ARCHIVE_ROOT = "http://web.archive.org/web/20250708180027/"
+SOURCE_BASE = "https://www.myfootdr.com.au"
+LISTING_PATH = "/our-clinics/"
+PHONE_PATTERN = /\d{2}\s?\d{4}\s?\d{4}/
+REQUEST_DELAY = 1.0
+REQUEST_JITTER = 0.5
+CLINIC_LINKS_CACHE_PATH = File.expand_path("../tmp/clinic_links_cache.json", __dir__)
+CLINIC_STATUS_CACHE_PATH = File.expand_path("../tmp/clinic_status_cache.json", __dir__)
+def normalize_archive_url(raw_href)
+  href = raw_href.to_s.strip
+  raise ArgumentError, "Missing href" if href.empty?
+
+  return href if href.start_with?("http") && href.include?("web.archive.org")
+
+  if href.start_with?("/web/")
+    return "https://web.archive.org#{href}"
+  end
+
+  absolute_source = if href.start_with?("http")
+                      href
+                    else
+                      URI.join(SOURCE_BASE, href).to_s
+                    end
+
+  "#{ARCHIVE_ROOT}#{absolute_source}"
+end
+
+def fetch_document(url, retries: 5, abort_on_failure: true)
+  warn "Fetching #{url}"
+  retries.times do |attempt|
+    stdout, status = Open3.capture2e("curl", "-sSL", url)
+    if status.success?
+      sleep(REQUEST_DELAY + rand * REQUEST_JITTER)
+      return Nokogiri::HTML(stdout)
+    end
+
+    warn "FAILURE #{url} (attempt #{attempt + 1}/#{retries}): #{stdout.strip}"
+
+    wait_time = 70 + rand(6)
+    warn "Waiting #{wait_time}s before retrying #{url}"
+    sleep wait_time
+  end
+  message = "Request failed for #{url} after #{retries} attempts"
+  abort message if abort_on_failure
+  warn message
+  nil
+end
+
+def text_from(node)
+  return nil unless node
+
+  cleaned = node.dup
+  cleaned.css(".i-heartxp").remove
+
+  cleaned.xpath(".//text()")
+      .map { |text_node| text_node.text.strip }
+      .reject(&:empty?)
+      .join(", ")
+end
+
+def service_slug_from_href(href)
+  href.to_s.split("/").reject(&:empty?).last
+end
+
+def service_name_from_href(href)
+  slug = service_slug_from_href(href)
+  return nil unless slug
+
+  slug.tr("-", " ")
+end
+
+def extract_email(link)
+  return nil unless link
+
+  href = link["href"].to_s
+  if (match = href.match(/mailto:([^?]+)/))
+    return match[1]
+  end
+
+  cleaned = link.dup
+  cleaned.css(".i-heartxp").remove
+  cleaned.text.strip
+end
+
+def format_phone(link)
+  return nil unless link
+
+  href = link["href"].to_s
+  if (match = href.match(/tel:([^?]+)/))
+    normalized = match[1]
+  else
+    normalized = link.text
+  end
+
+  normalize_phone_text(normalized)
+end
+
+def normalize_phone_text(text)
+  return nil unless text
+
+  digits = text.gsub(/[^0-9+]/, "")
+  return nil if digits.empty?
+
+  digits.gsub(/^(\d{2})(\d{4})(\d{4})$/, "\\1 \\2 \\3")
+end
+
+def scrape_clinic_page(url)
+  clinic_doc = fetch_document(url, abort_on_failure: false)
+  return { error: "Unable to fetch clinic page", services: [] } unless clinic_doc
+  metabox = clinic_doc.at_css(".clinic-metabox")
+
+  address = text_from(metabox&.at_css(".address"))
+  email_link = metabox&.at_css("a[title*='Send an email'], a[href*='mailto:']")
+  phone_link = metabox&.at_css("a[href^='tel:']")
+  fallback_phone_raw = metabox&.xpath(".//text()")&.map { |node| node.text.strip }&.find { |txt| txt.match?(PHONE_PATTERN) || txt.include?("Call") }
+  fallback_phone = normalize_phone_text(fallback_phone_raw)
+  phone_text = format_phone(phone_link) || fallback_phone
+
+  services = clinic_doc.css(".clinic-2020-services article[data-href]").map do |article|
+    href = article["data-href"].to_s
+    {
+      title: article.at_css("h3")&.text&.strip,
+      derived_name: service_name_from_href(href),
+      slug: service_slug_from_href(href),
+      url: normalize_archive_url(href)
+    }
+  end
+
+  {
+    address: address,
+    email: extract_email(email_link),
+    phone: phone_text,
+    services: services
+  }
+end
+
+def load_json_cache(path)
+  return unless File.exist?(path)
+
+  JSON.parse(File.read(path), symbolize_names: true)
+end
+
+def save_json_cache(path, data)
+  FileUtils.mkdir_p(File.dirname(path))
+  File.write(path, JSON.pretty_generate(data))
+end
+
+def load_status_cache
+  return {} unless File.exist?(CLINIC_STATUS_CACHE_PATH)
+
+  JSON.parse(File.read(CLINIC_STATUS_CACHE_PATH), symbolize_names: true)
+end
+
+def save_status_cache(data)
+  FileUtils.mkdir_p(File.dirname(CLINIC_STATUS_CACHE_PATH))
+  File.write(CLINIC_STATUS_CACHE_PATH, JSON.pretty_generate(data))
+end
+
+def build_clinic_links
+  listing_url = "#{ARCHIVE_ROOT}#{SOURCE_BASE}#{LISTING_PATH}"
+  listing_doc = fetch_document(listing_url)
+
+  region_articles = listing_doc.css(".featured-posts article[data-href]")
+
+  regions = region_articles.map do |article|
+    data_href = article["data-href"].to_s.strip
+    next if data_href.empty?
+
+    {
+      name: article.at_css("h3")&.text&.strip,
+      data_href: data_href,
+      region_url: normalize_archive_url(data_href)
+    }
+  end.compact
+
+  clinics = regions.each_with_object({}) do |region, acc|
+    region_doc = fetch_document(region[:region_url], abort_on_failure: false)
+    unless region_doc
+      acc[region[:name]] = []
+      next
+    end
+
+    clinic_links = region_doc.css(".div-table.responsive-table.regional-clinics a.feature-button")
+    acc[region[:name]] = clinic_links.map do |link|
+      {
+        name: link.at_css(".clinic-name")&.text&.strip,
+        url: normalize_archive_url(link["href"])
+      }
+    end
+  end
+
+  {
+    listing_url: listing_url,
+    regions: regions,
+    clinics: clinics
+  }
+end
+
+def clinic_links_data(refresh:)
+  unless refresh
+    cached = load_json_cache(CLINIC_LINKS_CACHE_PATH)
+    return cached if cached
+  end
+
+  data = build_clinic_links
+  save_json_cache(CLINIC_LINKS_CACHE_PATH, data)
+  data
+end
+
+def enrich_clinic_details(links_data, refresh:)
+  status_cache = refresh ? {} : load_status_cache
+  status_changed = false
+
+  clinics_with_details = links_data[:clinics].each_with_object({}) do |(region_name, clinic_list), acc|
+    acc[region_name] = clinic_list.map do |clinic|
+      cache_key = clinic[:url]
+      status_entry = status_cache[cache_key]
+
+      should_fetch = refresh || status_entry.nil? || status_entry[:status] != "success"
+      details = nil
+      unless should_fetch
+        details = status_entry[:data]
+        should_fetch = true unless details
+      end
+
+      if should_fetch
+        details = scrape_clinic_page(cache_key)
+        status_cache[cache_key] = {
+          status: details[:error] ? "failed" : "success",
+          data: details[:error] ? nil : details,
+          last_error: details[:error],
+          updated_at: Time.now.utc.iso8601
+        }
+        status_changed = true
+      end
+
+      clinic.merge(details)
+    end
+  end
+
+  save_status_cache(status_cache) if status_changed || refresh
+
+  clinics_with_details
+end
+
+def build_output(refresh:)
+  links_data = clinic_links_data(refresh: refresh)
+  clinics = enrich_clinic_details(links_data, refresh: refresh)
+
+  {
+    listing_url: links_data[:listing_url],
+    regions: links_data[:regions],
+    clinics: clinics
+  }
+end
+
+options = { refresh: false, stdout: false }
+OptionParser.new do |opts|
+  opts.on("--stdout", "Print CSV to STDOUT instead of writing a file") { options[:stdout] = true }
+  opts.on("--refresh", "Force re-fetch of clinic data (ignore cache)") { options[:refresh] = true }
+end.parse!
+
+output = build_output(refresh: options[:refresh])
+clinics = output[:clinics]
+
+csv = CSV.generate(headers: true) do |csv_builder|
+  csv_builder << ["Name of Clinic", "Address", "Email", "Phone", "Services"]
+
+  clinics.values.flatten.each do |clinic|
+    services = clinic[:services] || []
+    service_names = services.map { |service| service[:title] || service[:derived_name] }.compact
+
+    csv_builder << [
+      clinic[:name],
+      clinic[:address],
+      clinic[:email],
+      clinic[:phone],
+      service_names.join(" | ")
+    ]
+  end
+end
+
+if options[:stdout]
+  puts csv
+else
+  timestamp = Time.now.utc.strftime("%Y%m%d")
+  output_path = "clinics_#{timestamp}.csv"
+  File.write(output_path, csv)
+  warn "Wrote CSV to #{output_path}"
+end
