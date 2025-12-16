@@ -1,34 +1,32 @@
 #!/usr/bin/env ruby
 # frozen_string_literal: true
 
-require "csv"
-require "fileutils"
-require "json"
-require "nokogiri"
-require "open3"
-require "optparse"
-require "time"
-require "uri"
+require 'csv'
+require 'fileutils'
+require 'json'
+require 'nokogiri'
+require 'open3'
+require 'optparse'
+require 'time'
+require 'uri'
 
-ARCHIVE_ROOT = "http://web.archive.org/web/20250708180027/"
-SOURCE_BASE = "https://www.myfootdr.com.au"
-LISTING_PATH = "/our-clinics/"
+ARCHIVE_ROOT = 'http://web.archive.org/web/20250708180027/'
+SOURCE_BASE = 'https://www.myfootdr.com.au'
+LISTING_PATH = '/our-clinics/'
 PHONE_PATTERN = /\d{2}\s?\d{4}\s?\d{4}/
 REQUEST_DELAY = 1.0
 REQUEST_JITTER = 0.5
-CLINIC_LINKS_CACHE_PATH = File.expand_path("../tmp/clinic_links_cache.json", __dir__)
-CLINIC_STATUS_CACHE_PATH = File.expand_path("../tmp/clinic_status_cache.json", __dir__)
+CLINIC_LINKS_CACHE_PATH = File.expand_path('../tmp/clinic_links_cache.json', __dir__)
+CLINIC_STATUS_CACHE_PATH = File.expand_path('../tmp/clinic_status_cache.json', __dir__)
 def normalize_archive_url(raw_href)
   href = raw_href.to_s.strip
-  raise ArgumentError, "Missing href" if href.empty?
+  raise ArgumentError, 'Missing href' if href.empty?
 
-  return href if href.start_with?("http") && href.include?("web.archive.org")
+  return href if href.start_with?('http') && href.include?('web.archive.org')
 
-  if href.start_with?("/web/")
-    return "https://web.archive.org#{href}"
-  end
+  return "https://web.archive.org#{href}" if href.start_with?('/web/')
 
-  absolute_source = if href.start_with?("http")
+  absolute_source = if href.start_with?('http')
                       href
                     else
                       URI.join(SOURCE_BASE, href).to_s
@@ -40,7 +38,7 @@ end
 def fetch_document(url, retries: 5, abort_on_failure: true)
   warn "Fetching #{url}"
   retries.times do |attempt|
-    stdout, status = Open3.capture2e("curl", "-sSL", url)
+    stdout, status = Open3.capture2e('curl', '-sSL', url)
     if status.success?
       sleep(REQUEST_DELAY + rand * REQUEST_JITTER)
       return Nokogiri::HTML(stdout)
@@ -48,7 +46,7 @@ def fetch_document(url, retries: 5, abort_on_failure: true)
 
     warn "FAILURE #{url} (attempt #{attempt + 1}/#{retries}): #{stdout.strip}"
 
-    wait_time = 70 + rand(6)
+    wait_time = rand(70..75)
     warn "Waiting #{wait_time}s before retrying #{url}"
     sleep wait_time
   end
@@ -62,47 +60,47 @@ def text_from(node)
   return nil unless node
 
   cleaned = node.dup
-  cleaned.css(".i-heartxp").remove
+  cleaned.css('.i-heartxp').remove
 
-  cleaned.xpath(".//text()")
-      .map { |text_node| text_node.text.strip }
-      .reject(&:empty?)
-      .join(", ")
+  cleaned.xpath('.//text()')
+         .map { |text_node| text_node.text.strip }
+         .reject(&:empty?)
+         .join(', ')
 end
 
 def service_slug_from_href(href)
-  href.to_s.split("/").reject(&:empty?).last
+  href.to_s.split('/').reject(&:empty?).last
 end
 
 def service_name_from_href(href)
   slug = service_slug_from_href(href)
   return nil unless slug
 
-  slug.tr("-", " ")
+  slug.tr('-', ' ')
 end
 
 def extract_email(link)
   return nil unless link
 
-  href = link["href"].to_s
+  href = link['href'].to_s
   if (match = href.match(/mailto:([^?]+)/))
     return match[1]
   end
 
   cleaned = link.dup
-  cleaned.css(".i-heartxp").remove
+  cleaned.css('.i-heartxp').remove
   cleaned.text.strip
 end
 
 def format_phone(link)
   return nil unless link
 
-  href = link["href"].to_s
-  if (match = href.match(/tel:([^?]+)/))
-    normalized = match[1]
-  else
-    normalized = link.text
-  end
+  href = link['href'].to_s
+  normalized = if (match = href.match(/tel:([^?]+)/))
+                 match[1]
+               else
+                 link.text
+               end
 
   normalize_phone_text(normalized)
 end
@@ -110,28 +108,31 @@ end
 def normalize_phone_text(text)
   return nil unless text
 
-  digits = text.gsub(/[^0-9+]/, "")
+  digits = text.gsub(/[^0-9+]/, '')
   return nil if digits.empty?
 
-  digits.gsub(/^(\d{2})(\d{4})(\d{4})$/, "\\1 \\2 \\3")
+  digits.gsub(/^(\d{2})(\d{4})(\d{4})$/, '\\1 \\2 \\3')
 end
 
 def scrape_clinic_page(url)
   clinic_doc = fetch_document(url, abort_on_failure: false)
-  return { error: "Unable to fetch clinic page", services: [] } unless clinic_doc
-  metabox = clinic_doc.at_css(".clinic-metabox")
+  return { error: 'Unable to fetch clinic page', services: [] } unless clinic_doc
 
-  address = text_from(metabox&.at_css(".address"))
+  metabox = clinic_doc.at_css('.clinic-metabox')
+
+  address = text_from(metabox&.at_css('.address'))
   email_link = metabox&.at_css("a[title*='Send an email'], a[href*='mailto:']")
   phone_link = metabox&.at_css("a[href^='tel:']")
-  fallback_phone_raw = metabox&.xpath(".//text()")&.map { |node| node.text.strip }&.find { |txt| txt.match?(PHONE_PATTERN) || txt.include?("Call") }
+  fallback_phone_raw = metabox&.xpath('.//text()')&.map do |node|
+    node.text.strip
+  end&.find { |txt| txt.match?(PHONE_PATTERN) || txt.include?('Call') }
   fallback_phone = normalize_phone_text(fallback_phone_raw)
   phone_text = format_phone(phone_link) || fallback_phone
 
-  services = clinic_doc.css(".clinic-2020-services article[data-href]").map do |article|
-    href = article["data-href"].to_s
+  services = clinic_doc.css('.clinic-2020-services article[data-href]').map do |article|
+    href = article['data-href'].to_s
     {
-      title: article.at_css("h3")&.text&.strip,
+      title: article.at_css('h3')&.text&.strip,
       derived_name: service_name_from_href(href),
       slug: service_slug_from_href(href),
       url: normalize_archive_url(href)
@@ -172,14 +173,14 @@ def build_clinic_links
   listing_url = "#{ARCHIVE_ROOT}#{SOURCE_BASE}#{LISTING_PATH}"
   listing_doc = fetch_document(listing_url)
 
-  region_articles = listing_doc.css(".featured-posts article[data-href]")
+  region_articles = listing_doc.css('.featured-posts article[data-href]')
 
   regions = region_articles.map do |article|
-    data_href = article["data-href"].to_s.strip
+    data_href = article['data-href'].to_s.strip
     next if data_href.empty?
 
     {
-      name: article.at_css("h3")&.text&.strip,
+      name: article.at_css('h3')&.text&.strip,
       data_href: data_href,
       region_url: normalize_archive_url(data_href)
     }
@@ -192,11 +193,11 @@ def build_clinic_links
       next
     end
 
-    clinic_links = region_doc.css(".div-table.responsive-table.regional-clinics a.feature-button")
+    clinic_links = region_doc.css('.div-table.responsive-table.regional-clinics a.feature-button')
     acc[region[:name]] = clinic_links.map do |link|
       {
-        name: link.at_css(".clinic-name")&.text&.strip,
-        url: normalize_archive_url(link["href"])
+        name: link.at_css('.clinic-name')&.text&.strip,
+        url: normalize_archive_url(link['href'])
       }
     end
   end
@@ -223,12 +224,12 @@ def enrich_clinic_details(links_data, refresh:)
   status_cache = refresh ? {} : load_status_cache
   status_changed = false
 
-  clinics_with_details = links_data[:clinics].each_with_object({}) do |(region_name, clinic_list), acc|
-    acc[region_name] = clinic_list.map do |clinic|
+  clinics_with_details = links_data[:clinics].transform_values do |clinic_list|
+    clinic_list.map do |clinic|
       cache_key = clinic[:url]
       status_entry = status_cache[cache_key]
 
-      should_fetch = refresh || status_entry.nil? || status_entry[:status] != "success"
+      should_fetch = refresh || status_entry.nil? || status_entry[:status] != 'success'
       details = nil
       unless should_fetch
         details = status_entry[:data]
@@ -238,7 +239,7 @@ def enrich_clinic_details(links_data, refresh:)
       if should_fetch
         details = scrape_clinic_page(cache_key)
         status_cache[cache_key] = {
-          status: details[:error] ? "failed" : "success",
+          status: details[:error] ? 'failed' : 'success',
           data: details[:error] ? nil : details,
           last_error: details[:error],
           updated_at: Time.now.utc.iso8601
@@ -268,15 +269,15 @@ end
 
 options = { refresh: false, stdout: false }
 OptionParser.new do |opts|
-  opts.on("--stdout", "Print CSV to STDOUT instead of writing a file") { options[:stdout] = true }
-  opts.on("--refresh", "Force re-fetch of clinic data (ignore cache)") { options[:refresh] = true }
+  opts.on('--stdout', 'Print CSV to STDOUT instead of writing a file') { options[:stdout] = true }
+  opts.on('--refresh', 'Force re-fetch of clinic data (ignore cache)') { options[:refresh] = true }
 end.parse!
 
 output = build_output(refresh: options[:refresh])
 clinics = output[:clinics]
 
 csv = CSV.generate(headers: true) do |csv_builder|
-  csv_builder << ["Name of Clinic", "Address", "Email", "Phone", "Services"]
+  csv_builder << ['Name of Clinic', 'Address', 'Email', 'Phone', 'Services']
 
   clinics.values.flatten.each do |clinic|
     services = clinic[:services] || []
@@ -287,7 +288,7 @@ csv = CSV.generate(headers: true) do |csv_builder|
       clinic[:address],
       clinic[:email],
       clinic[:phone],
-      service_names.join(" | ")
+      service_names.join(' | ')
     ]
   end
 end
@@ -295,7 +296,7 @@ end
 if options[:stdout]
   puts csv
 else
-  timestamp = Time.now.utc.strftime("%Y%m%d")
+  timestamp = Time.now.utc.strftime('%Y%m%d')
   output_path = "clinics_#{timestamp}.csv"
   File.write(output_path, csv)
   warn "Wrote CSV to #{output_path}"

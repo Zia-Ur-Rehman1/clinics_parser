@@ -1,54 +1,85 @@
-# README
+# Clinic Scraper
 
-This repository ships a single scraper (`bin/scrape_clinics`) that gathers clinic
-information from the archived `myfootdr.com.au` site. Share this README together
-with the script when validating the deliverable.
+`bin/scrape_clinics` crawls the archived myfootdr.com.au directory, walks every
+region page collected from the Internet Archive, and compiles a CSV of clinic
+contact information plus services. Share this README when handing over the
+script.
+
+## How it works
+
+1. Normalize every link so it points to the archived snapshot (`ARCHIVE_ROOT`).
+2. Fetch the `our-clinics` listing, extract region cards, then fetch each
+   region’s table of clinics.
+3. Visit every clinic page, extracting address, email, phone (with fallback
+   parsing), and the service cards shown on the page.
+4. Cache the intermediate link graph and per-clinic scrape results so reruns are
+   fast and gentle on Wayback.
+5. Emit a CSV with columns `Name of Clinic`, `Address`, `Email`, `Phone`,
+   `Services` (pipe-delimited service names).
 
 ## Requirements
 
-- Ruby 3.3.4 (`.ruby-version` is included)
-- Bundler (`gem install bundler` if needed)
+- Ruby 3.3.4 (`.ruby-version` is included for `rbenv`/`asdf`)
+- Bundler (`gem install bundler` if you do not already have it)
 - `curl`
 
-Install dependencies once:
+Install once:
 
 ```bash
 bundle install
 ```
 
-This pulls in `nokogiri`, which the scraper uses for HTML parsing.
+This pulls in `nokogiri` for HTML parsing along with the standard libs used by
+the script.
 
-## Scraping archived clinics
+## Usage
 
 ```
-bin/scrape_clinics                  # writes clinics_YYYYMMDD.csv
-bin/scrape_clinics --stdout         # print CSV to STDOUT instead
-bin/scrape_clinics --refresh        # rebuild caches before writing CSV
+bin/scrape_clinics                  # writes clinics_YYYYMMDD.csv to cwd
+bin/scrape_clinics --stdout         # print CSV instead of writing a file
+bin/scrape_clinics --refresh        # ignore caches and re-fetch everything
+bin/scrape_clinics --refresh --stdout
 ```
 
-These commands fetch the archived `our-clinics` listing and region pages, then
-produce a CSV with the columns `Name of Clinic`, `Address`, `Email`, `Phone`,
-`Services` (services joined with `|`).
+### Output fields
 
 Each clinic row contains:
 
-- Clinic name 
-- Address 
-- Email 
-- Phone number 
-- Pipe-separated list of service cards
+- Clinic name
+- Street address (cleaned from `.clinic-metabox`)
+- Email (direct `mailto:` or rendered text)
+- Phone number (normalised `XX XXXX XXXX`, with fallback text parsing)
+- `Services` – pipe-separated list of service cards discovered on the page
 
-If a clinic page cannot be reached after multiple attempts, the script leaves the
-row blank for address/email/phone, logs the failure, and marks the clinic as
-`failed` in the status cache so a later run can retry automatically. By default,
-`bin/scrape_clinics` writes a timestamped CSV (e.g., `clinics_20250115.csv`) in
-the current directory; pass `--stdout` to stream the CSV instead.
+Failures are noted in the stderr logs. When a clinic cannot be fetched after the
+configured retries, the script stores the failure in the status cache and leaves
+the CSV columns blank so later runs can retry automatically.
 
-## Caching & resume
+## Caching & resume strategy
 
-- `tmp/clinic_links_cache.json`: snapshot of the region pages + clinic URLs.
-  Delete this or pass `--refresh` to rebuild the link graph.
-- `tmp/clinic_status_cache.json`: per-clinic success/failure metadata and the
-  last good payload. Ordinary runs skip clinics already marked `success`, which
-  keeps subsequent runs fast and light on Wayback. Use `--refresh` to force a
-  full re-scrape and rebuild this cache.
+- `tmp/clinic_links_cache.json` – stores the full region list plus clinic URLs.
+  Delete this file or pass `--refresh` if the upstream structure changes.
+- `tmp/clinic_status_cache.json` – per-clinic metadata recording the last
+  success/failure, captured payload, and timestamp. Keeps routine runs quick by
+  skipping clinics already marked `success`. Use `--refresh` to repopulate.
+
+Both caches are JSON and safe to inspect or version-control if desired.
+
+## Troubleshooting
+
+- **Wayback throttling:** The script already waits between requests and backs
+  off on failures, but repeated throttling errors can still happen. Re-run later
+  or add a longer delay if needed.
+- **Empty CSV fields:** Usually means the clinic page lacked the element (rare)
+  or Wayback temporarily failed. Check stderr logs or delete the status cache
+  entry for that clinic before rerunning.
+- **Different archive snapshot:** Update `ARCHIVE_ROOT` at the top of
+  `bin/scrape_clinics` to target a newer Wayback timestamp, then run with
+  `--refresh`.
+
+## Extending the scraper
+
+- Add new CSV columns by editing the final `CSV.generate` block.
+- Implement additional services parsing inside `scrape_clinic_page`.
+- Swap in live-site crawling by changing `ARCHIVE_ROOT` and `SOURCE_BASE`
+  together (subject to robots.txt and rate limits).
